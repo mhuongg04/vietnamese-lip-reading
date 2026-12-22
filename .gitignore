@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.env
+.venv/
+venv/
+envs/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data, checkpoints & logs (nên lưu trên Google Drive)
+checkpoints/
+dataset/
+mouth_roi/
+landmarks/
+fairseq_data/
+labels/
+experiments/
+preprocessing_assets/
+*.pt
+*.pth
+*.mp4
+*.pkl
+*.log
+*.csv
+*.tsv
+*.wrd
+!configs/*.yaml
+
+# OS
+.DS_Store

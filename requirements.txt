@@ -1,0 +1,11 @@
+numpy==1.23.5
+python-speech-features==0.6
+sentencepiece==0.1.96
+editdistance==0.6.0
+omegaconf==2.0.6
+hydra-core==1.0.7
+opencv-python-headless==4.8.1.78
+scikit-image==0.21.0
+scikit-video==1.1.11
+tqdm
+pandas

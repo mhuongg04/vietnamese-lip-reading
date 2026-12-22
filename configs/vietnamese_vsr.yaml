@@ -1,0 +1,91 @@
+# @package _global_
+
+common:
+  fp16: true
+  log_format: json
+  log_interval: 100
+  tensorboard_logdir: tblog
+  seed: 1337
+  user_dir: /content/av_hubert/avhubert
+
+distributed_training:
+  distributed_world_size: 1
+  find_unused_parameters: true
+  ddp_backend: c10d
+
+dataset:
+  num_workers: 2
+  max_tokens: 1500
+  max_tokens_valid: 1500
+  train_subset: train
+  valid_subset: valid
+  validate_interval: 2
+
+optimization:
+  max_update: 25000
+  sentence_avg: true
+  update_freq: [4]
+  lr: [0.00005]
+
+checkpoint:
+  save_dir: /content/drive/MyDrive/Vietnamese_Lip_Reading/experiments/clean_v2
+  save_interval: 2
+  save_interval_updates: 2000
+  keep_interval_updates: 2
+  keep_best_checkpoints: 5
+  best_checkpoint_metric: loss
+  maximize_best_checkpoint_metric: false
+
+model:
+  _name: av_hubert_seq2seq
+  w2v_path: /content/drive/MyDrive/Vietnamese_Lip_Reading/checkpoints/base_lrs3_iter5.pt
+  apply_mask: false
+  layerdrop: 0.1
+  dropout: 0.0
+  activation_dropout: 0.1
+  attention_dropout: 0.0
+  decoder_layers: 6
+  decoder_dropout: 0.1
+  decoder_attention_dropout: 0.0
+  decoder_activation_dropout: 0.1
+  freeze_finetune_updates: 1500
+  share_decoder_input_output_embed: true
+  decoder_normalize_before: true
+
+task:
+  _name: av_hubert_pretraining
+  is_s2s: true
+  data: /content/drive/MyDrive/Vietnamese_Lip_Reading/fairseq_data
+  label_dir: /content/drive/MyDrive/Vietnamese_Lip_Reading/labels
+  tokenizer_bpe_model: /content/drive/MyDrive/Vietnamese_Lip_Reading/tokenizer/vlr_bpe.model
+  normalize: true
+  labels: [wrd]
+  single_target: true
+  fine_tuning: true
+  stack_order_audio: 4
+  tokenizer_bpe_name: sentencepiece
+  max_sample_size: 500
+  modalities: [video]
+  image_aug: true
+  pad_audio: true
+  random_crop: false
+
+criterion:
+  _name: label_smoothed_cross_entropy
+  label_smoothing: 0.1
+  report_accuracy: true
+  sentence_avg: true
+
+optimizer:
+  _name: adam
+  adam_betas: (0.9,0.98)
+  adam_eps: 1e-08
+  weight_decay: 0.02
+
+lr_scheduler:
+  _name: tri_stage
+  warmup_steps: 1500
+  hold_steps: 0
+  decay_steps: 23500
+  init_lr_scale: 0.01
+  final_lr_scale: 0.05
