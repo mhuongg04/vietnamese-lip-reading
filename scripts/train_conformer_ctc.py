@@ -43,6 +43,7 @@ def main():
     parser = argparse.ArgumentParser(description="Train Conformer-CTC trên dữ liệu mouth_roi đã xử lý")
     parser.add_argument("--project", default="/content/drive/MyDrive/Vietnamese_Lip_Reading")
     parser.add_argument("--output-dir", default="/content/drive/MyDrive/Vietnamese_Lip_Reading/experiments/conformer_ctc_v1")
+    parser.add_argument("--resume", type=str, default=None, help="Đường dẫn checkpoint_last.pt để resume")
     parser.add_argument("--use-clean", action="store_true", help="Dùng train_clean.tsv / valid_clean.tsv nếu đã lọc QC")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -100,7 +101,29 @@ def main():
     scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
 
     best_cer = float("inf")
-    for epoch in range(1, args.epochs + 1):
+    start_epoch = 1
+
+    if args.resume:
+        resume_path = Path(args.resume)
+        if not resume_path.is_file():
+            raise FileNotFoundError(f"Không tìm thấy checkpoint resume: {resume_path}")
+        ckpt = torch.load(resume_path, map_location=device)
+        model.load_state_dict(ckpt["model"])
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        if "scaler" in ckpt and device.type == "cuda":
+            scaler.load_state_dict(ckpt["scaler"])
+        best_cer = ckpt.get("best_cer", ckpt.get("val_cer", float("inf")))
+        start_epoch = ckpt.get("epoch", 0) + 1
+        print(f"Resumed from {resume_path} at epoch {start_epoch} (best_cer={best_cer:.4f})")
+
+    if start_epoch > args.epochs:
+        print(f"start_epoch ({start_epoch}) > epochs ({args.epochs}), không còn epoch nào để chạy.")
+        return
+
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         model.train()
         optimizer.zero_grad(set_to_none=True)
@@ -145,12 +168,16 @@ def main():
             "epoch": epoch,
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "best_cer": best_cer,
             "val_cer": m_tone["CER"],
             "val_wer": m_tone["WER"],
         }
         torch.save(ckpt, out_dir / "checkpoint_last.pt")
         if m_tone["CER"] < best_cer:
             best_cer = m_tone["CER"]
+            ckpt["best_cer"] = best_cer
             torch.save(ckpt, out_dir / "checkpoint_best.pt")
             print(f"  --> Saved new best model (CER={best_cer:.4f})")
 
