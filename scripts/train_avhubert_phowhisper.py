@@ -14,15 +14,25 @@ from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.dataset_vsr import FairseqMouthROIDataset, vsr_collate_fn
 
-
-def _register_avhubert_modules():
-    """Thử import các module AV-HuBERT/Fairseq nếu repo có đăng ký custom task."""
-    candidates = [
-        "avhubert",
-        "avhubert.hubconf",
-        "fairseq_cli.train",
+def add_avhubert_paths(avhubert_root: str = "/content/av_hubert") -> Path:
+    root = Path(avhubert_root)
+    paths = [
+        root,                  # để import avhubert.*
+        root / "fairseq",      # để import fairseq.* (vì fairseq nằm lồng trong av_hubert/fairseq)
     ]
-    for mod in candidates:
+    for p in reversed(paths):
+        if p.is_dir():
+            s = str(p)
+            if s not in sys.path:
+                sys.path.insert(0, s)
+    return root
+
+
+add_avhubert_paths("/content/av_hubert")
+
+def _register_avhubert_modules(avhubert_root: str = "/content/av_hubert"):
+    add_avhubert_paths(avhubert_root)
+    for mod in ("avhubert", "avhubert.hubconf", "fairseq_cli.train"):
         try:
             importlib.import_module(mod)
         except Exception:
