@@ -1,5 +1,4 @@
 import argparse
-import importlib
 import sys
 import time
 from pathlib import Path
@@ -7,6 +6,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+from torchvision.models.video import R3D_18_Weights, r3d_18
 from tqdm.auto import tqdm
 from transformers import WhisperForConditionalGeneration, WhisperTokenizer
 from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
@@ -14,105 +14,43 @@ from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.dataset_vsr import FairseqMouthROIDataset, vsr_collate_fn
 
-def add_avhubert_paths(avhubert_root: str = "/content/av_hubert") -> Path:
-    root = Path(avhubert_root)
-    paths = [
-        root,                  # để import avhubert.*
-        root / "fairseq",      # để import fairseq.* (vì fairseq nằm lồng trong av_hubert/fairseq)
-    ]
-    for p in reversed(paths):
-        if p.is_dir():
-            s = str(p)
-            if s not in sys.path:
-                sys.path.insert(0, s)
-    return root
 
+class R3DVisualEncoderWrapper(nn.Module):
+    """Encoder video thuần PyTorch (không phụ thuộc fairseq), xuất (B, T', 512)."""
 
-add_avhubert_paths("/content/av_hubert")
-
-def _register_avhubert_modules(avhubert_root: str = "/content/av_hubert"):
-    add_avhubert_paths(avhubert_root)
-    for mod in ("avhubert", "avhubert.hubconf", "fairseq_cli.train"):
-        try:
-            importlib.import_module(mod)
-        except Exception:
-            pass
-
-
-class AVHuBERTVisualEncoderWrapper(nn.Module):
-    """Chuẩn hóa output của checkpoint AV-HuBERT/Fairseq về (B, T_vis, D_vis)."""
-
-    def __init__(self, fairseq_model: nn.Module):
+    def __init__(self, pretrained: bool = True):
         super().__init__()
-        self.model = fairseq_model
+        weights = R3D_18_Weights.DEFAULT if pretrained else None
+        backbone = r3d_18(weights=weights)
+        self.stem = backbone.stem
+        self.layer1 = backbone.layer1
+        self.layer2 = backbone.layer2
+        self.layer3 = backbone.layer3
+        self.layer4 = backbone.layer4
+        self.pool_hw = nn.AdaptiveAvgPool2d((1, 1))
 
     def forward(self, vids: torch.Tensor) -> torch.Tensor:
-        # Chuẩn hóa vids về (B, 1, T, H, W)
+        # Chuẩn hóa vids về (B, 3, T, H, W)
         if vids.ndim == 4:
-            vids = vids.unsqueeze(1)
-        elif vids.ndim == 5 and vids.shape[1] != 1 and vids.shape[2] == 1:
-            vids = vids.permute(0, 2, 1, 3, 4)
+            vids = vids.unsqueeze(1).repeat(1, 3, 1, 1, 1)
+        elif vids.ndim == 5:
+            if vids.shape[1] == 1:
+                vids = vids.repeat(1, 3, 1, 1, 1)
+            elif vids.shape[2] == 1:
+                vids = vids.permute(0, 2, 1, 3, 4).repeat(1, 3, 1, 1, 1)
 
-        batch_size = vids.shape[0]
-        net_input = {"source": {"video": vids, "audio": None}, "padding_mask": None}
-
-        if hasattr(self.model, "extract_finetune"):
-            out = self.model.extract_finetune(**net_input)
-            feats = out["encoder_out"] if isinstance(out, dict) else out[0]
-        elif hasattr(self.model, "w2v_encoder"):
-            out = self.model.w2v_encoder(net_input)
-            feats = out["encoder_out"] if isinstance(out, dict) else out[0]
-        elif hasattr(self.model, "encoder"):
-            out = self.model.encoder(vids)
-            feats = out["encoder_out"] if isinstance(out, dict) else out[0]
-        else:
-            out = self.model(**net_input, features_only=True)
-            feats = out["x"] if isinstance(out, dict) else out[0]
-
-        if isinstance(feats, (list, tuple)):
-            feats = feats[0]
-
-        # Fairseq thường trả (T, B, D) -> đổi về (B, T, D)
-        if feats.ndim == 3 and feats.shape[0] != batch_size and feats.shape[1] == batch_size:
-            feats = feats.transpose(0, 1)
-
-        return feats.contiguous()
-
-
-def load_avhubert_encoder(ckpt_path: str, device: torch.device):
-    """Tải checkpoint AV-HuBERT qua Fairseq và trả về (wrapper, d_vis)."""
-    _register_avhubert_modules()
-    from fairseq import checkpoint_utils
-
-    models, cfg, _ = checkpoint_utils.load_model_ensemble_and_task([str(ckpt_path)])
-    base_model = models[0].to(device).eval()
-    wrapper = AVHuBERTVisualEncoderWrapper(base_model).to(device).eval()
-
-    d_vis = None
-    for attr_path in (
-        ("model", "encoder_embed_dim"),
-        ("model", "w2v_args", "model", "encoder_embed_dim"),
-        ("encoder_embed_dim",),
-    ):
-        cur = cfg
-        ok = True
-        for name in attr_path:
-            cur = getattr(cur, name, None)
-            if cur is None:
-                ok = False
-                break
-        if ok and isinstance(cur, int):
-            d_vis = cur
-            break
-
-    if d_vis is None:
-        d_vis = 1024 if "large" in str(ckpt_path).lower() else 768
-
-    return wrapper, int(d_vis)
+        x = self.stem(vids)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)  # (B, 512, T', H', W')
+        b, c, t, h, w = x.shape
+        x = self.pool_hw(x.reshape(b * t, c, h, w)).reshape(b, t, c)
+        return x.contiguous()
 
 
 class VisualToWhisperProjector(nn.Module):
-    """Chiếu đặc trưng từ AV-HuBERT (25 fps, D_vis) sang không gian ẩn của Whisper Decoder (50 Hz, D_dec)."""
+    """Chiếu đặc trưng visual (B, T', D_vis) sang không gian ẩn của Whisper Decoder."""
 
     def __init__(self, d_vis: int, d_dec: int):
         super().__init__()
@@ -122,7 +60,6 @@ class VisualToWhisperProjector(nn.Module):
         self.proj = nn.Linear(d_dec, d_dec)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, T_vis, D_vis) -> (B, 2*T_vis, D_dec)
         h = self.upsample(x.transpose(1, 2)).transpose(1, 2)
         h = self.act(h)
         h = self.norm(h)
@@ -130,8 +67,8 @@ class VisualToWhisperProjector(nn.Module):
         return h
 
 
-class AVHuBERTPhoWhisper(nn.Module):
-    def __init__(self, visual_encoder, d_vis: int, whisper_model_name: str, use_lora: bool = True):
+class LipWhisperModel(nn.Module):
+    def __init__(self, visual_encoder: nn.Module, d_vis: int, whisper_model_name: str, use_lora: bool = True):
         super().__init__()
         self.visual_encoder = visual_encoder
         for p in self.visual_encoder.parameters():
@@ -159,7 +96,7 @@ class AVHuBERTPhoWhisper(nn.Module):
 
         self.projector = VisualToWhisperProjector(d_vis=d_vis, d_dec=d_dec)
 
-    def forward(self, vids: torch.Tensor, decoder_input_ids: torch.Tensor):
+    def forward(self, vids: torch.Tensor, decoder_input_ids: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
             self.visual_encoder.eval()
             vis_feats = self.visual_encoder(vids).float()
@@ -169,8 +106,7 @@ class AVHuBERTPhoWhisper(nn.Module):
             input_ids=decoder_input_ids,
             encoder_hidden_states=enc_hidden,
         )
-        logits = self.proj_out(dec_out.last_hidden_state)
-        return logits
+        return self.proj_out(dec_out.last_hidden_state)
 
 
 def _make_scaler(enabled: bool):
@@ -188,10 +124,10 @@ def _autocast_ctx(enabled: bool):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", default="/content/drive/MyDrive/Vietnamese_Lip_Reading")
-    parser.add_argument("--avhubert-ckpt", required=True, help="Đường dẫn checkpoint AV-HuBERT pretrained")
     parser.add_argument("--whisper-model", default="openai/whisper-small")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--use-clean", action="store_true")
+    parser.add_argument("--no-pretrained-vis", action="store_true", help="Tắt weight pretrained cho R3D-18")
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=4)
@@ -229,8 +165,9 @@ def main():
         pin_memory=(device.type == "cuda"),
     )
 
-    visual_encoder, d_vis = load_avhubert_encoder(args.avhubert_ckpt, device)
-    model = AVHuBERTPhoWhisper(visual_encoder, d_vis, args.whisper_model, use_lora=True).to(device)
+    visual_encoder = R3DVisualEncoderWrapper(pretrained=not args.no_pretrained_vis).to(device).eval()
+    d_vis = 512
+    model = LipWhisperModel(visual_encoder, d_vis, args.whisper_model, use_lora=True).to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
